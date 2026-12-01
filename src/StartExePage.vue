@@ -1,26 +1,24 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { AppDialog } from '@lucky-apps/client-ui'
 import {
-  ArrowRight,
-  Back,
+  ArrowLeft,
   Delete,
   Document,
   Edit,
-  Folder,
   FolderAdd,
   FolderOpened,
   Monitor,
-  MoreFilled,
   Plus,
-  Refresh,
   SetUp,
-  VideoPlay
+  VideoPlay,
 } from '@element-plus/icons-vue'
 import { iconUrl, service, type LauncherApp, type LauncherFolder } from './rpc'
 
 defineOptions({ name: 'StartExePage' })
+
+const PAGE_SIZE = 9
 
 const folders = ref<LauncherFolder[]>([])
 const loading = ref(true)
@@ -28,6 +26,7 @@ const error = ref('')
 const activeFolderId = ref<number | null>(null)
 const dragOver = ref(false)
 const failedIcons = ref<Set<string>>(new Set())
+const appPage = ref(0)
 
 function markIconFailed(path: string) {
   if (!path || failedIcons.value.has(path)) return
@@ -56,13 +55,13 @@ function openCardMenu(event: MouseEvent, kind: 'folder' | 'app', item: { id: num
   event.stopPropagation()
   const host = event.currentTarget as HTMLElement
   const rect = host.getBoundingClientRect()
-  const x = event.clientX - rect.left
-  const y = event.clientY - rect.top
+  const width = kind === 'folder' ? 150 : 172
+  const height = kind === 'folder' ? 168 : 152
   cardMenu.value = {
     kind,
     id: item.id,
-    x: kind === 'folder' ? Math.min(x, rect.width - 148) : x,
-    y: kind === 'folder' ? Math.min(y, rect.height - 168) : y,
+    x: Math.max(4, Math.min(event.clientX - rect.left, rect.width - width)),
+    y: Math.max(4, Math.min(event.clientY - rect.top, rect.height - height)),
   }
 }
 
@@ -130,6 +129,37 @@ const activeFolder = computed(() => (
   folders.value.find(folder => folder.id === activeFolderId.value) || null
 ))
 
+// ============================================================
+// 文件夹内九宫格分页（每页 9 个）
+// ============================================================
+const appPageCount = computed(() => (
+  Math.max(1, Math.ceil((activeFolder.value?.apps.length || 0) / PAGE_SIZE))
+))
+const appPageIndex = computed(() => Math.min(appPage.value, appPageCount.value - 1))
+const pagedApps = computed(() => (
+  (activeFolder.value?.apps || []).slice(appPageIndex.value * PAGE_SIZE, appPageIndex.value * PAGE_SIZE + PAGE_SIZE)
+))
+
+let wheelAt = 0
+function onWheel(event: WheelEvent) {
+  if (!activeFolder.value || event.ctrlKey || Math.abs(event.deltaY) < 8) return
+  event.preventDefault()
+  closeCardMenu()
+  const now = Date.now()
+  if (now - wheelAt < 240) return
+  wheelAt = now
+  const step = event.deltaY > 0 ? 1 : -1
+  appPage.value = Math.max(0, Math.min(appPageCount.value - 1, appPageIndex.value + step))
+}
+
+const pageScroll = ref<any>(null)
+
+watch(activeFolderId, () => {
+  appPage.value = 0
+  closeCardMenu()
+  pageScroll.value?.setScrollTop(0)
+})
+
 const EXT_ICONS: Record<string, unknown> = {
   exe: Monitor,
   app: Monitor,
@@ -141,10 +171,6 @@ const EXT_ICONS: Record<string, unknown> = {
 function iconOf(app: LauncherApp) {
   const ext = (baseName(app.path).split('.').pop() || '').toLowerCase()
   return EXT_ICONS[ext] || Document
-}
-
-function previewApps(folder: LauncherFolder) {
-  return folder.apps.slice(0, folder.apps.length > 6 ? 5 : 6)
 }
 
 async function persist() {
@@ -240,14 +266,6 @@ function launchAll() {
   if (activeFolder.value) launchApps(activeFolder.value.apps)
 }
 
-async function openRecycleBin() {
-  try {
-    await service.openRecycleBin()
-  } catch (err: any) {
-    ElMessage.error(err.message)
-  }
-}
-
 async function revealApp(app: LauncherApp) {
   try {
     await service.reveal(app.path)
@@ -312,24 +330,6 @@ async function deleteApp(app: LauncherApp) {
   folder.apps = folder.apps.filter(item => item.id !== app.id)
   await persist()
   ElMessage.success('已删除')
-}
-
-async function deleteFolder() {
-  const folder = activeFolder.value
-  if (!folder) return
-  try {
-    await ElMessageBox.confirm(
-      `删除文件夹「${folder.title}」及其中 ${folder.apps.length} 个应用？`,
-      '删除文件夹',
-      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' }
-    )
-  } catch {
-    return
-  }
-  folders.value = folders.value.filter(item => item.id !== folder.id)
-  activeFolderId.value = null
-  await persist()
-  ElMessage.success('已删除文件夹')
 }
 
 async function launchFolder(folder: LauncherFolder) {
@@ -448,9 +448,11 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <el-scrollbar class="wr-page start-page">
+  <el-scrollbar ref="pageScroll" class="wr-page start-page">
     <div
       class="wr-page-inner"
+      :class="{ 'is-folder-open': activeFolder }"
+      @wheel="onWheel"
       @dragenter.prevent="onDragEnter"
       @dragover.prevent
       @dragleave="onDragLeave"
@@ -460,29 +462,21 @@ onBeforeUnmount(() => {
         <div class="header-main">
           <div class="wr-eyebrow">Launcher</div>
           <div class="title-row">
-            <el-button
-              v-if="activeFolder"
-              text
-              circle
-              size="small"
-              aria-label="返回"
-              title="返回启动台"
-              @click="closeFolder"
-            >
-              <el-icon :size="16"><Back /></el-icon>
-            </el-button>
             <h1 class="wr-page-title">{{ activeFolder ? activeFolder.title : '启动台' }}</h1>
             <span class="wr-chip">
               {{ activeFolder ? `${activeFolder.apps.length} 个应用` : `${folders.length} 个文件夹 · ${appTotal} 个应用` }}
             </span>
           </div>
           <p class="wr-page-subtitle">
-            {{ activeFolder ? '双击启动 · 右键更多 · 拖入文件加入当前文件夹' : '把常用应用收进文件夹，拖入即添加，双击即启动。' }}
+            {{ activeFolder ? '双击启动 · 滚轮翻页 · 右键更多' : '把常用应用收进文件夹，拖入即添加，双击即启动。' }}
           </p>
         </div>
 
         <div class="header-actions">
           <template v-if="activeFolder">
+            <el-button text @click="closeFolder">
+              <el-icon><ArrowLeft /></el-icon><span>返回启动台</span>
+            </el-button>
             <el-button type="primary" :disabled="!activeFolder.apps.length" @click="launchAll">
               <el-icon><VideoPlay /></el-icon><span>启动全部</span>
             </el-button>
@@ -512,7 +506,7 @@ onBeforeUnmount(() => {
       />
 
       <div v-loading="loading" element-loading-text="正在读取启动台…" class="start-body">
-        <!-- 文件夹总览 -->
+        <!-- 文件夹总览（保持原样） -->
         <template v-if="!activeFolder">
           <div v-if="!loading" class="folder-grid">
             <article
@@ -589,57 +583,72 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
-        <!-- 文件夹详情 -->
+        <!-- 文件夹详情：九宫格 + 滚轮分页 -->
         <template v-else>
-          <div class="folder-view">
-            <div class="app-grid">
-              <article
-                v-for="app in activeFolder.apps"
-                :key="app.id"
-                class="app-tile"
-                :title="`双击启动 · 右键更多\n${app.path}`"
-                @dblclick="launchOne(app)"
-                @contextmenu.prevent.stop="openCardMenu($event, 'app', app)"
-              >
-                <span class="app-icon">
-                  <img
-                    v-if="hasRealIcon(app)"
-                    class="app-img"
-                    :src="iconUrl(app.path)"
-                    alt=""
-                    @error="markIconFailed(app.path)"
-                  />
-                  <el-icon v-else :size="22"><component :is="iconOf(app)" /></el-icon>
-                </span>
-                <div class="app-meta">
-                  <span class="app-title">{{ app.title }}</span>
-                </div>
-
-                <div
-                  v-if="cardMenu?.kind === 'app' && cardMenu.id === app.id"
-                  class="card-menu app-menu"
-                  @click.stop
-                  @contextmenu.prevent
+          <div class="app-stage">
+            <transition name="page-fade" mode="out-in">
+              <div v-if="activeFolder.apps.length" :key="`apps-${activeFolder.id}-${appPageIndex}`" class="app-grid">
+                <article
+                  v-for="app in pagedApps"
+                  :key="app.id"
+                  class="app-tile"
+                  :title="`双击启动 · 右键更多\n${app.path}`"
+                  @dblclick="launchOne(app)"
+                  @contextmenu.prevent.stop="openCardMenu($event, 'app', app)"
                 >
-                  <button type="button" @click.stop="runAppCommand('launch', app)">
-                    <el-icon><VideoPlay /></el-icon><span>启动</span>
-                  </button>
-                  <button type="button" @click.stop="runAppCommand('edit', app)">
-                    <el-icon><Edit /></el-icon><span>编辑</span>
-                  </button>
-                  <button type="button" @click.stop="runAppCommand('reveal', app)">
-                    <el-icon><FolderOpened /></el-icon><span>位置</span>
-                  </button>
-                  <button type="button" class="danger" @click.stop="runAppCommand('delete', app)">
-                    <el-icon><Delete /></el-icon><span>删除</span>
-                  </button>
-                </div>
-              </article>
-            </div>
+                  <span class="app-icon">
+                    <img
+                      v-if="hasRealIcon(app)"
+                      class="app-img"
+                      :src="iconUrl(app.path)"
+                      alt=""
+                      @error="markIconFailed(app.path)"
+                    />
+                    <el-icon v-else :size="22"><component :is="iconOf(app)" /></el-icon>
+                  </span>
+                  <div class="app-meta">
+                    <span class="app-title">{{ app.title }}</span>
+                  </div>
 
-            <p v-if="!activeFolder.apps.length" class="folder-empty-hint">
-              双击应用即可启动，拖入文件会自动加入当前文件夹。
-            </p>
+                  <div
+                    v-if="cardMenu?.kind === 'app' && cardMenu.id === app.id"
+                    class="card-menu app-menu"
+                    :style="{ left: `${cardMenu.x}px`, top: `${cardMenu.y}px` }"
+                    @click.stop
+                    @dblclick.stop
+                    @contextmenu.prevent
+                  >
+                    <button type="button" @click.stop="runAppCommand('launch', app)">
+                      <el-icon><VideoPlay /></el-icon><span>启动</span>
+                    </button>
+                    <button type="button" @click.stop="runAppCommand('edit', app)">
+                      <el-icon><Edit /></el-icon><span>编辑</span>
+                    </button>
+                    <button type="button" @click.stop="runAppCommand('reveal', app)">
+                      <el-icon><FolderOpened /></el-icon><span>位置</span>
+                    </button>
+                    <button type="button" class="danger" @click.stop="runAppCommand('delete', app)">
+                      <el-icon><Delete /></el-icon><span>删除</span>
+                    </button>
+                  </div>
+                </article>
+              </div>
+              <p v-else-if="!loading" class="folder-empty-hint">
+                双击应用即可启动，拖入文件会自动加入当前文件夹。
+              </p>
+            </transition>
+          </div>
+
+          <div v-if="appPageCount > 1" class="page-dots">
+            <button
+              v-for="n in appPageCount"
+              :key="n"
+              type="button"
+              class="page-dot"
+              :class="{ active: appPageIndex === n - 1 }"
+              :aria-label="`第 ${n} 页`"
+              @click="appPage = n - 1"
+            />
           </div>
         </template>
       </div>
@@ -719,15 +728,33 @@ onBeforeUnmount(() => {
         </div>
       </transition>
     </div>
-
   </el-scrollbar>
 </template>
 
 <style scoped>
-
-
 .start-page {
   flex: 1;
+  min-height: 0;
+}
+
+.start-page :deep(.el-scrollbar__view) {
+  height: 100%;
+}
+
+/* 文件夹内部：九宫格铺满可视区域，滚轮只翻页不滚动页面 */
+.wr-page-inner.is-folder-open {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding-bottom: 22px;
+}
+
+.wr-page-inner.is-folder-open .start-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
   min-height: 0;
 }
 
@@ -737,6 +764,11 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 20px;
   margin-bottom: 22px;
+}
+
+.is-folder-open .start-header {
+  flex: none;
+  margin-bottom: 18px;
 }
 
 .title-row {
@@ -761,6 +793,11 @@ onBeforeUnmount(() => {
   margin-bottom: 16px;
 }
 
+.is-folder-open .start-alert {
+  flex: none;
+  margin-bottom: 14px;
+}
+
 .start-body {
   min-height: 240px;
 }
@@ -775,7 +812,7 @@ onBeforeUnmount(() => {
 }
 
 /* ============================================================
-   文件夹网格
+   文件夹网格（总览保持原样）
    ============================================================ */
 .folder-grid {
   display: grid;
@@ -813,43 +850,12 @@ onBeforeUnmount(() => {
   outline-offset: 2px;
 }
 
-
-
-
 .folder-card-head {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-}
-
-.folder-view {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-
-
-
-.folder-title-wrap,
-.folder-view-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.folder-badge {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  flex: none;
-  border-radius: 12px;
-  color: hsl(var(--folder-hue, 215) 55% 45%);
-  background: color-mix(in srgb, hsl(var(--folder-hue, 215) 75% 60%) 14%, transparent);
 }
 
 .folder-heading {
@@ -871,17 +877,6 @@ onBeforeUnmount(() => {
   margin-top: 2px;
   color: var(--el-text-color-secondary);
   font-size: 11px;
-}
-
-.folder-arrow {
-  flex: none;
-  color: var(--el-text-color-placeholder);
-  transition: transform 0.18s ease, color 0.18s ease;
-}
-
-.folder-card:hover .folder-arrow {
-  transform: translateX(3px);
-  color: var(--el-color-primary);
 }
 
 .folder-icons {
@@ -926,14 +921,147 @@ onBeforeUnmount(() => {
   object-fit: contain;
 }
 
+/* ============================================================
+   文件夹内九宫格
+   ============================================================ */
+.app-stage {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-height: 0;
+  container-type: size;
+}
+
+/* 取可用区域里最大的正方形，保证每一格都是正方形 */
+.app-grid {
+  display: grid;
+  width: min(100cqw, 100cqh);
+  height: min(100cqw, 100cqh);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.app-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  padding: 16px 14px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 20px;
+  background: var(--el-bg-color);
+  cursor: default;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+}
+
+.app-tile:hover {
+  transform: translateY(-2px);
+  border-color: color-mix(in srgb, var(--el-color-primary) 45%, var(--el-border-color-lighter));
+  background: var(--el-fill-color-lighter);
+}
+
+.app-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-color-primary);
+  transition: transform 0.15s ease;
+}
+
+.app-tile:hover .app-icon {
+  transform: scale(1.06);
+}
+
 .app-img {
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
+  width: 38px;
+  height: 38px;
   object-fit: contain;
 }
 
-/* 右键菜单直接长在卡片里 */
+.app-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+}
+
+.app-title {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--el-text-color-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.folder-empty-hint {
+  margin: 0;
+  padding: 4px 0 2px;
+  color: var(--el-text-color-placeholder);
+  font-size: 12px;
+  text-align: center;
+}
+
+.page-dots {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 18px;
+  padding-top: 4px;
+}
+
+.page-dot {
+  width: 7px;
+  height: 7px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: var(--el-border-color);
+  cursor: pointer;
+  transition: width 0.18s ease, background 0.18s ease;
+}
+
+.page-dot.active {
+  width: 20px;
+  background: var(--el-color-primary);
+}
+
+.page-dot:hover:not(.active) {
+  background: var(--el-text-color-placeholder);
+}
+
+.page-dot:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
+}
+
+.page-fade-enter-active,
+.page-fade-leave-active {
+  transition: opacity 0.14s ease;
+}
+
+.page-fade-enter-from,
+.page-fade-leave-to {
+  opacity: 0;
+}
+
+/* ============================================================
+   右键菜单（保持原来的卡片内菜单）
+   ============================================================ */
 .card-menu {
   position: absolute;
   z-index: 6;
@@ -992,28 +1120,9 @@ onBeforeUnmount(() => {
   width: 132px;
 }
 
+/* 应用右键菜单：跟文件夹卡片一致的竖排样式 */
 .app-menu {
-  inset: 5px;
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 4px;
-  min-width: 0;
-  padding: 5px;
-  animation-name: card-menu-fade;
-}
-
-.app-menu button {
-  flex-direction: column;
-  justify-content: center;
-  gap: 4px;
-  padding: 4px 2px;
-  border-radius: 10px;
-  font-size: 10px;
-  text-align: center;
-}
-
-.app-menu button:hover {
-  transform: translateY(-1px);
+  width: 156px;
 }
 
 @keyframes card-menu-pop {
@@ -1025,121 +1134,6 @@ onBeforeUnmount(() => {
     opacity: 1;
     transform: scale(1) translateY(0);
   }
-}
-
-@keyframes card-menu-fade {
-  from {
-    opacity: 0;
-    transform: scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-.app-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
-  gap: 10px;
-}
-
-.app-tile {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  height: 118px;
-  padding: 14px 12px 12px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 16px;
-  background: var(--el-bg-color);
-  cursor: default;
-  transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
-}
-
-.app-tile:hover {
-  transform: translateY(-2px);
-  border-color: color-mix(in srgb, var(--el-color-primary) 45%, var(--el-border-color-lighter));
-  background: var(--el-fill-color-lighter);
-}
-
-.app-icon {
-  display: grid;
-  place-items: center;
-  width: 48px;
-  height: 48px;
-  flex: none;
-  border-radius: 14px;
-  color: var(--el-color-primary);
-  background: var(--el-fill-color-lighter);
-  transition: transform 0.15s ease;
-}
-
-.app-tile:hover .app-icon {
-  transform: scale(1.06);
-}
-
-.app-icon .app-img {
-  width: 34px;
-  height: 34px;
-}
-
-.app-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  min-width: 0;
-  width: 100%;
-}
-
-.app-title {
-  max-width: 100%;
-  overflow: hidden;
-  color: var(--el-text-color-primary);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.app-add-tile {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  width: 100%;
-  height: 118px;
-  padding: 14px 12px 12px;
-  border: 1.5px dashed var(--el-border-color);
-  border-radius: 16px;
-  background: transparent;
-  color: var(--el-text-color-secondary);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-  transition: border-color 0.18s ease, background 0.18s ease;
-}
-
-.app-add-tile .el-icon {
-  color: var(--el-color-primary);
-}
-
-.app-add-tile:hover {
-  border-color: color-mix(in srgb, var(--el-color-primary) 55%, var(--el-border-color));
-  background: color-mix(in srgb, var(--el-color-primary) 6%, transparent);
-}
-
-.folder-empty-hint {
-  margin: 0;
-  padding: 4px 0 2px;
-  color: var(--el-text-color-placeholder);
-  font-size: 12px;
-  text-align: center;
 }
 
 /* ============================================================
@@ -1193,8 +1187,7 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 860px) {
-  .start-header,
-  .folder-view-head {
+  .start-header {
     flex-direction: column;
     align-items: flex-start;
   }
@@ -1202,6 +1195,22 @@ onBeforeUnmount(() => {
   .folder-grid {
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
   }
+
+  .app-grid {
+    gap: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-tile,
+  .app-icon,
+  .page-dot {
+    transition: none;
+  }
+
+  .page-fade-enter-active,
+  .page-fade-leave-active {
+    transition: none;
+  }
 }
 </style>
-

@@ -192,10 +192,13 @@ function openRecycleBin() {
 function reveal(payload: any) {
   const file = String(payload?.path || '').trim()
   if (!file) throw new Error('缺少文件路径')
-  const child = spawn('explorer.exe', [`/select,${file}`], {
+  if (!existsSync(file)) throw new Error(`文件不存在：${file}`)
+  // explorer 只认「/select, 不加引号、路径加引号」；Node 默认会把整个参数加引号导致静默失败
+  const child = spawn('explorer.exe', [`/select,"${file}"`], {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
+    windowsVerbatimArguments: true,
   })
   child.once('error', error => console.error('[la-start-exe] 打开位置失败:', error.message))
   child.unref()
